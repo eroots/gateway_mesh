@@ -5,7 +5,7 @@ import os
 
 from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ...gui.worker import run_async
@@ -189,6 +189,11 @@ class ModelPanel(PlotPanel):
         zlo, zhi = s.model.surface().z_range
         txt = (f"{s.model.n_earth_cells:,} earth cells ({s.model.n_cells:,} total); "
                f"ρ {10 ** lo:.3g} - {10 ** hi:.3g} Ω·m; surface {zlo:.0f} to {zhi:.0f} m.<br>")
+        if s.model.values_from:
+            txt += (f"resistivities from {os.path.basename(s.model.values_from)} "
+                    "(a mesh without an inversion result).<br>")
+        if s.model.values_warning:
+            txt += f"<span style='color:#b45309'>{s.model.values_warning}.</span><br>"
         if len(s.receivers):
             txt += f"{len(s.receivers)} receivers from {os.path.basename(rec_path)}"
         else:
@@ -196,6 +201,12 @@ class ModelPanel(PlotPanel):
                    "or fit the georeferencing</span>"
         self.model_info.setText(txt)
         self.log(f"model loaded: {s.model.n_earth_cells} earth cells, {len(s.receivers)} receivers")
+        if s.model.values_from:
+            self.log(f"  no conductivity array in the model: resistivities from {s.model.values_from}")
+        if s.model.values_warning:
+            self.log(f"  WARNING: {s.model.values_warning}")
+            QMessageBox.warning(self, "No materials file",
+                                s.model.values_warning[0].upper() + s.model.values_warning[1:] + ".")
         if self.project.georef.crs:
             self._apply_stored_georef()
         elif (self.project.georef.method == "stations" and self.project.georef.station_source

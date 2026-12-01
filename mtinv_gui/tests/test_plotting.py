@@ -199,6 +199,42 @@ def test_crinkle_plan_slice():
                        for p in cr.polys) - 1e6) < 1e-3
 
 
+def test_mesh_from_the_setup_gui_reads_its_materials():
+    """A setup-GUI mesh (model.vtu) has only material ids, as float32 point data, like
+    deal.II writes them: the conductivities come from the like-named .materials."""
+    import pyvista as pv
+
+    with tempfile.TemporaryDirectory() as d:
+        _session(d)                                       # writes synthetic.vtu + receivers
+        g = pv.read(os.path.join(d, "synthetic.vtu"))
+        sigma = np.asarray(g.point_data["conductivity"])
+        ids = np.select([sigma < 1e-7, sigma > 0.5], [1, 7], 2).astype("float32")   # air, 1 / 100 ohm-m
+        del g.point_data["conductivity"]
+        g.point_data["material"] = ids
+        path = os.path.join(d, "model.vtu")
+        g.save(path)
+        src = GoFEMVtuSource()
+        m = src.load(path)                                # no .materials: a default, and a warning
+        assert "model.materials" in m.values_warning and "100 ohm-m" in m.values_warning
+        assert np.array_equal(m.is_air, ids[np.asarray(g.cells).reshape(-1, 9)[:, 1]] == 1)
+        assert np.allclose(m.grid.cell_data["log10_rho"][~m.is_air], 2.0)
+        with open(os.path.join(d, "model.materials"), "w") as fh:
+            fh.write("# id name conductivity permitivitty\niso\n1 air 1.0e-08 0\n2 ground 1.0e-02 0\n")
+        try:
+            src.load(path)
+        except ValueError as exc:
+            assert "[7]" in str(exc), exc
+        else:
+            raise AssertionError("loaded with material 7 missing")
+        with open(os.path.join(d, "model.materials"), "a") as fh:
+            fh.write("7 conductor 1.0e+00 0\n")
+        m = src.load(path)
+        assert m.values_from.endswith("model.materials") and not m.values_warning
+        ref = GoFEMVtuSource().load(os.path.join(d, "synthetic.vtu"))     # the same model, with conductivity
+        assert np.array_equal(m.is_air, ref.is_air)
+        assert np.allclose(m.grid.cell_data["log10_rho"][~m.is_air], ref.grid.cell_data["log10_rho"][~ref.is_air])
+
+
 def test_geotiff_export():
     import rasterio
 

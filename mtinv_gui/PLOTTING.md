@@ -36,7 +36,12 @@ folder work too.
 
 1. **Model.** Pick the code (GoFEM only for now) and the model `.vtu`. The
    receivers file is found automatically (`receivers_projected.csv` next to
-   the model or one level up). Then **georeference** it in one of three ways:
+   the model or one level up). A mesh straight from `mtinv` (`model.vtu`, before any
+   inversion) has no conductivity array, only each cell's material id: its
+   resistivities are read from the like-named `.materials` file next to it
+   (`model.materials`), and the Model tab says so. Without that file it warns and
+   draws every earth cell at 100 Ω·m, with material 1 (mtinv's air) as air, so the
+   mesh and stations can still be looked at. Then **georeference** it in one of three ways:
    * **Match receivers to EDI coordinates.** Point it at the EDI folder or a
      `.lst`. The receiver names are matched to the EDIs and the origin is
      solved by least squares. `auto` tries the survey's UTM zones and the

@@ -50,11 +50,16 @@ class ModelGrid:
     """
 
     def __init__(self, grid, is_air: np.ndarray, source_path: str = "",
-                 code: str = ""):
+                 code: str = "", values_from: str = ""):
         self.grid = grid
         self.is_air = np.asarray(is_air, dtype=bool)
         self.source_path = source_path
         self.code = code
+        #: where the resistivities came from when it isn't the model file itself
+        #: (e.g. the ``.materials`` file next to a mesh written by the setup GUI)
+        self.values_from = values_from
+        #: set when the resistivities are made up (no ``.materials`` found): say so
+        self.values_warning = ""
         self._earth = None
         self._surface = None
 
@@ -176,8 +181,41 @@ class ModelSource:
         return ""
 
 
+def read_materials(path: str) -> dict[int, float]:
+    """GoFEM ``.materials``: an ``iso`` line, then ``id name conductivity permittivity``
+    per line -> ``{id: conductivity}``."""
+    out: dict[int, float] = {}
+    with open(path, "r", errors="replace") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 3 or line.lstrip().startswith("#"):
+                continue
+            try:
+                out[int(parts[0])] = float(parts[2])
+            except ValueError:
+                continue
+    return out
+
+
+#: a mesh with material ids but no ``.materials``: air is the setup GUI's id 1, every
+#: other cell gets this resistivity (ohm-m) so it can still be drawn
+DEFAULT_RESISTIVITY_OHM_M = 100.0
+AIR_MATERIAL_ID = 1
+
+
+def materials_file_for(path: str) -> str:
+    """The ``.materials`` that goes with a mesh: ``<stem>.materials`` next to it
+    (``model.vtu`` -> ``model.materials``); "" if there is none."""
+    cand = os.path.splitext(os.path.abspath(path))[0] + ".materials"
+    return cand if os.path.isfile(cand) else ""
+
+
 class GoFEMVtuSource(ModelSource):
     """GoFEM inversion output (deal.II ``DataOut`` ``.vtu``).
+
+    A mesh straight from the setup GUI (``model.vtu``, not yet inverted) has no
+    ``conductivity`` array, only each cell's ``material`` id: its conductivities
+    are read from the like-named ``.materials`` file.
 
     deal.II's mesh frame is X = North, Y = East, Z = depth (positive down);
     ``conductivity`` is point data but constant per cell (each cell owns its
@@ -195,13 +233,19 @@ class GoFEMVtuSource(ModelSource):
 
         raw = pv.read(path)
         conn = _hex_connectivity(raw)
+        values_from = ""
         if "conductivity" in raw.cell_data:
             sigma = np.asarray(raw.cell_data["conductivity"], dtype="float64")
         elif "conductivity" in raw.point_data:
             sigma = np.asarray(raw.point_data["conductivity"], dtype="float64")[conn[:, 0]]
         else:
-            raise ValueError(f"{os.path.basename(path)} has no 'conductivity' array "
-                             f"(found: {', '.join(raw.array_names) or 'none'})")
+            sigma, values_from = self._sigma_from_materials(path, raw, conn)
+        warning = ""
+        if values_from is None:
+            values_from = ""
+            warning = (f"no {os.path.splitext(os.path.basename(path))[0]}.materials next to the "
+                       f"model: every earth cell is shown at {DEFAULT_RESISTIVITY_OHM_M:g} ohm-m "
+                       f"(material {AIR_MATERIAL_ID} as air)")
         p = np.asarray(raw.points, dtype="float64")
         # voxels (11) assume axis-ordered corners, which the axis swap below
         # breaks -- renumber them as hexahedra (12) first
@@ -216,7 +260,41 @@ class GoFEMVtuSource(ModelSource):
         is_air = sigma <= AIR_CONDUCTIVITY
         with np.errstate(divide="ignore"):
             grid.cell_data["log10_rho"] = -np.log10(np.maximum(sigma, 1e-30))
-        return ModelGrid(grid, is_air, source_path=path, code=self.code)
+        model = ModelGrid(grid, is_air, source_path=path, code=self.code, values_from=values_from)
+        model.values_warning = warning
+        return model
+
+    @staticmethod
+    def _sigma_from_materials(path, raw, conn):
+        """Conductivity per cell from its ``material`` id and the like-named
+        ``.materials`` file; ``(sigma, materials path)``.  With no such file: air for
+        material :data:`AIR_MATERIAL_ID`, :data:`DEFAULT_RESISTIVITY_OHM_M` for the rest,
+        and ``None`` for the path."""
+        name = os.path.basename(path)
+        ids = None
+        for key in ("material", "material_id"):
+            if key in raw.cell_data:
+                ids = np.asarray(raw.cell_data[key])
+            elif key in raw.point_data:
+                ids = np.asarray(raw.point_data[key])[conn[:, 0]]
+            if ids is not None:
+                break
+        if ids is None:
+            raise ValueError(f"{name} has neither a 'conductivity' nor a 'material' array "
+                             f"(found: {', '.join(raw.array_names) or 'none'})")
+        ids = np.rint(ids).astype(np.int64)          # deal.II writes ids as float32 point data
+        mat_path = materials_file_for(path)
+        if not mat_path:
+            sigma = np.where(ids == AIR_MATERIAL_ID, 1e-8, 1.0 / DEFAULT_RESISTIVITY_OHM_M)
+            return sigma, None
+        sigma_of = read_materials(mat_path)
+        uniq, inv = np.unique(ids, return_inverse=True)
+        missing = [int(i) for i in uniq if int(i) not in sigma_of]
+        if missing:
+            raise ValueError(f"{len(missing)} material ids in {name} aren't in "
+                             f"{os.path.basename(mat_path)} (e.g. {missing[:5]})")
+        sigma = np.array([sigma_of[int(i)] for i in uniq], dtype="float64")[inv]
+        return sigma, mat_path
 
     def read_receivers(self, path: str) -> Receivers:
         """``receivers_projected.csv``: ``Dipole <name> 1 <x=N> <y=E> <z=depth>``
